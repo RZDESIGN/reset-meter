@@ -50,15 +50,7 @@ enum CodexCommand {
         try process.run()
         defer {
             try? input.fileHandleForWriting.close()
-            if process.isRunning {
-                process.terminate()
-                let deadline = ProcessInfo.processInfo.systemUptime + 1
-                while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
-                    Thread.sleep(forTimeInterval: 0.01)
-                }
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            }
-            process.waitUntilExit()
+            SubprocessRunner.terminateAndWait(process, grace: 1)
             try? output.fileHandleForReading.close()
         }
 

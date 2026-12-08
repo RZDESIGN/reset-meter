@@ -92,18 +92,18 @@ enum ClaudeDesktopUsageReader {
             throw UsageReadError.claudeLocalUnavailable
         }
 
-        let windows: [(shortKey: String, liveID: String, label: String, duration: Int)] = [
-            ("fh", "claude-five_hour", "5-hour", 300),
-            ("sd", "claude-seven_day", "Weekly", 10_080),
-            ("so", "claude-seven_day_opus", "Weekly · Opus", 10_080),
-            ("sn", "claude-seven_day_sonnet", "Weekly · Sonnet", 10_080),
-            ("oa", "claude-seven_day_oauth_apps", "Weekly · OAuth apps", 10_080),
-            ("cw", "claude-seven_day_cowork", "Weekly · Cowork", 10_080),
+        let windows: [(shortKey: String, liveID: String, label: String, duration: Int, contributesToHeadline: Bool)] = [
+            ("fh", "claude-five_hour", "5-hour", 300, true),
+            ("sd", "claude-seven_day", "Weekly", 10_080, true),
+            ("so", "claude-seven_day_opus", "Weekly · Opus", 10_080, false),
+            ("sn", "claude-seven_day_sonnet", "Weekly · Sonnet", 10_080, false),
+            ("oa", "claude-seven_day_oauth_apps", "Weekly · OAuth apps", 10_080, false),
+            ("cw", "claude-seven_day_cowork", "Weekly · Cowork", 10_080, false),
         ]
 
         let sampleDate = Date(timeIntervalSince1970: latest.t / 1_000)
         let sampleAge = max(0, now.timeIntervalSince(sampleDate))
-        var limits = windows.compactMap { shortKey, liveID, label, duration -> UsageLimit? in
+        var limits = windows.compactMap { shortKey, liveID, label, duration, contributesToHeadline -> UsageLimit? in
             guard let rawUsed = latest.u[shortKey], rawUsed.isFinite else { return nil }
             let previousReset = previousSnapshot?.limits
                 .first(where: { $0.id == liveID || $0.label == label })?
@@ -117,15 +117,26 @@ enum ClaudeDesktopUsageReader {
                 usedPercent: windowResetSinceSample ? 0 : rawUsed,
                 resetsAt: preservedReset,
                 durationMinutes: duration,
-                displayMode: .remaining
+                displayMode: .remaining,
+                contributesToHeadline: contributesToHeadline
             )
         }
 
         // Desktop history omits model-scoped windows; retain a live reading only until its verified reset.
-        let cachedModelLimits = previousSnapshot?.limits.filter { limit in
-            limit.id.hasPrefix("claude-seven_day_")
-                && !limits.contains(where: { $0.id == limit.id })
-                && (limit.resetsAt.map { $0 > now } ?? false)
+        let cachedModelLimits = previousSnapshot?.limits.compactMap { limit -> UsageLimit? in
+            guard limit.id.hasPrefix("claude-seven_day_"),
+                  !limits.contains(where: { $0.id == limit.id }),
+                  limit.resetsAt.map({ $0 > now }) ?? false else { return nil }
+            return UsageLimit(
+                id: limit.id,
+                label: limit.label,
+                usedPercent: limit.usedPercent,
+                resetsAt: limit.resetsAt,
+                resetIsEstimated: limit.resetIsEstimated,
+                durationMinutes: limit.durationMinutes,
+                displayMode: limit.displayMode,
+                contributesToHeadline: false
+            )
         } ?? []
         limits.append(contentsOf: cachedModelLimits)
 

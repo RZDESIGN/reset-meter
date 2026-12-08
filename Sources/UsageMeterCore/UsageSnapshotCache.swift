@@ -43,7 +43,8 @@ public enum UsageSnapshotCache {
                     usedPercent: 0,
                     resetsAt: nil,
                     durationMinutes: limit.durationMinutes,
-                    displayMode: limit.displayMode
+                    displayMode: limit.displayMode,
+                    contributesToHeadline: limit.contributesToHeadline
                 )
             }
             return limit

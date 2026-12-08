@@ -47,7 +47,8 @@ func claudeIncludesFableAlongsideLegacyWindowsRegardlessOfActiveFlag(_ isActive:
     let expectedReset = try #require(ISO8601DateFormatter().date(from: "2026-11-21T14:00:00Z"))
     #expect(abs(try #require(fable.resetsAt).timeIntervalSince(expectedReset) - 0.123456) < 0.001)
     #expect(!fable.resetIsEstimated)
-    #expect(usage.headlinePercent == 18)
+    #expect(!fable.contributesToHeadline)
+    #expect(usage.headlinePercent == 44)
 }
 
 @Test func claudeReadsModernOnlyWindowsWithStableIDsAndNoDuplicates() throws {
@@ -65,7 +66,8 @@ func claudeIncludesFableAlongsideLegacyWindowsRegardlessOfActiveFlag(_ isActive:
     #expect(usage.limits.map(\.label) == ["5-hour", "Weekly", "Weekly · Fable"])
     #expect(usage.limits.map(\.durationMinutes) == [300, 10_080, 10_080])
     #expect(usage.limits.map(\.displayPercent) == [100, 41, 0])
-    #expect(usage.headlinePercent == 0)
+    // Exhausted Fable must not make the main menu-bar meter look empty while overall Claude models still have 41% left.
+    #expect(usage.headlinePercent == 41)
 }
 
 @Test(arguments: [
@@ -97,6 +99,28 @@ func claudeIgnoresMalformedModelWindows(_ json: String) throws {
     """#.utf8), now: .now)
     #expect(usage.limits.map(\.id) == ["claude-seven_day_opus"])
     #expect(usage.limits.map(\.label) == ["Weekly · Opus"])
+    // When only a model-scoped window is reported, headlinePercent still falls back to it.
+    #expect(usage.headlinePercent == 70)
+}
+
+@Test func claudeExhaustedFableDoesNotEmptyHeadlineAndDecodesLegacyCacheCleanly() throws {
+    let legacyCacheJSON = Data(#"""
+    {
+      "provider": "claude",
+      "updatedAt": 818418479.8,
+      "sourceDescription": "Live local Claude usage",
+      "isStale": false,
+      "planName": "Max 20×",
+      "limits": [
+        {"id": "claude-seven_day", "label": "Weekly", "usedPercent": 61, "resetsAt": 818776799.5, "resetIsEstimated": false, "durationMinutes": 10080, "displayMode": "remaining"},
+        {"id": "claude-seven_day_fable", "label": "Weekly · Fable", "usedPercent": 100, "resetsAt": 818776799.5, "resetIsEstimated": false, "durationMinutes": 10080, "displayMode": "remaining"}
+      ]
+    }
+    """#.utf8)
+    let decoded = try JSONDecoder().decode(ProviderUsage.self, from: legacyCacheJSON)
+    #expect(decoded.limits.map(\.displayPercent) == [39, 0])
+    #expect(decoded.limits.map(\.contributesToHeadline) == [true, false])
+    #expect(decoded.headlinePercent == 39)
 }
 
 @Test func claudePlanAndMetadataParseAcrossTiersAndLocalConfig() {
@@ -228,7 +252,8 @@ func claudeIgnoresMalformedModelWindows(_ json: String) throws {
     let data = Data(#"{"version":2,"samples":[{"t":2000000,"org":"org-work","u":{"fh":0,"sd":25}}]}"#.utf8)
     let fable = UsageLimit(
         id: "claude-seven_day_fable", label: "Weekly · Fable", usedPercent: 82,
-        resetsAt: Date(timeIntervalSince1970: 10_000), durationMinutes: 10_080, displayMode: .remaining
+        resetsAt: Date(timeIntervalSince1970: 10_000), durationMinutes: 10_080,
+        displayMode: .remaining, contributesToHeadline: false
     )
     let previous = ProviderUsage(
         provider: .claude, limits: [fable], updatedAt: Date(timeIntervalSince1970: 1_500),
@@ -239,7 +264,7 @@ func claudeIgnoresMalformedModelWindows(_ json: String) throws {
     )
     #expect(cached.limits.map(\.label) == ["5-hour", "Weekly", "Weekly · Fable"])
     #expect(cached.limits.last == fable)
-    #expect(cached.headlinePercent == 18)
+    #expect(cached.headlinePercent == 75)
     #expect(cached.isStale)
 
     let expired = try ClaudeDesktopUsageReader.parse(

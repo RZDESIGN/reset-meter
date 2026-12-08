@@ -227,6 +227,8 @@ public enum LocalInstallationDiscovery {
         }
         return fm.fileExists(atPath: home.appending(path: "Library/Application Support/Antigravity").path)
             || fm.fileExists(atPath: home.appending(path: ".gemini/antigravity").path)
+            || fm.fileExists(atPath: home.appending(path: ".gemini/antigravity-cli").path)
+            || fm.isExecutableFile(atPath: home.appending(path: ".local/bin/agy").path)
     }
 
     // MARK: - Cursor

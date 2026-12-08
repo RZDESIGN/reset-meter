@@ -67,6 +67,21 @@ import Testing
     #expect(found?.resolvingSymlinksInPath().path == bundled.resolvingSymlinksInPath().path)
 }
 
+@Test func detectsCLIOnlyAntigravityInstallation() throws {
+    let fm = FileManager.default
+    let home = fm.temporaryDirectory.appending(path: "ResetMeterAgyCLI-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: home) }
+
+    #expect(!LocalInstallationDiscovery.isAntigravityInstalled(home: home, applicationsDirectories: []))
+
+    let agy = home.appending(path: ".local/bin/agy")
+    try fm.createDirectory(at: agy.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: agy)
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: agy.path)
+
+    #expect(LocalInstallationDiscovery.isAntigravityInstalled(home: home, applicationsDirectories: []))
+}
+
 @Test func rejectsTraversalAndMalformedAccountIdentifiers() {
     #expect(!ProviderAccount(id: "../escape", provider: .codex, name: "Bad").isValid)
     #expect(!ProviderAccount(id: "codex/sub", provider: .codex, name: "Bad").isValid)

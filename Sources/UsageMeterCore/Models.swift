@@ -19,7 +19,7 @@ public enum UsageProvider: String, Codable, CaseIterable, Sendable {
         switch self {
         case .codex: "Reads local ChatGPT / Codex profile via bundled Codex CLI"
         case .claude: "Reads local Claude app & Claude Code profile (read-only)"
-        case .antigravity: "Reads live quotas from local Antigravity language server"
+        case .antigravity: "Reads live quotas from local Antigravity CLI (agy) or running Antigravity app"
         case .cursor: "Reads local Cursor app database (read-only)"
         }
     }
@@ -45,6 +45,7 @@ public struct UsageLimit: Identifiable, Codable, Equatable, Sendable {
     public let resetIsEstimated: Bool
     public let durationMinutes: Int?
     public let displayMode: UsageDisplayMode
+    public let contributesToHeadline: Bool
 
     public init(
         id: String,
@@ -53,7 +54,8 @@ public struct UsageLimit: Identifiable, Codable, Equatable, Sendable {
         resetsAt: Date?,
         resetIsEstimated: Bool = false,
         durationMinutes: Int? = nil,
-        displayMode: UsageDisplayMode = .consumed
+        displayMode: UsageDisplayMode = .consumed,
+        contributesToHeadline: Bool = true
     ) {
         self.id = id
         self.label = label
@@ -62,6 +64,31 @@ public struct UsageLimit: Identifiable, Codable, Equatable, Sendable {
         self.resetIsEstimated = resetIsEstimated
         self.durationMinutes = durationMinutes
         self.displayMode = displayMode
+        self.contributesToHeadline = contributesToHeadline
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(String.self, forKey: .id)
+        let label = try container.decode(String.self, forKey: .label)
+        let usedPercent = try container.decode(Double.self, forKey: .usedPercent)
+        let resetsAt = try container.decodeIfPresent(Date.self, forKey: .resetsAt)
+        let resetIsEstimated = try container.decodeIfPresent(Bool.self, forKey: .resetIsEstimated) ?? false
+        let durationMinutes = try container.decodeIfPresent(Int.self, forKey: .durationMinutes)
+        let displayMode = try container.decodeIfPresent(UsageDisplayMode.self, forKey: .displayMode) ?? .consumed
+        let defaultContributes = !id.hasPrefix("claude-seven_day_")
+        let contributesToHeadline = try container.decodeIfPresent(Bool.self, forKey: .contributesToHeadline)
+            ?? defaultContributes
+        self.init(
+            id: id,
+            label: label,
+            usedPercent: usedPercent,
+            resetsAt: resetsAt,
+            resetIsEstimated: resetIsEstimated,
+            durationMinutes: durationMinutes,
+            displayMode: displayMode,
+            contributesToHeadline: contributesToHeadline
+        )
     }
 
     public var displayPercent: Double {
@@ -103,7 +130,9 @@ public struct ProviderUsage: Codable, Equatable, Sendable {
     }
 
     public var headlinePercent: Int? {
-        limits.max(by: { $0.usedPercent < $1.usedPercent })
+        let candidates = limits.filter(\.contributesToHeadline)
+        let pool = candidates.isEmpty ? limits : candidates
+        return pool.max(by: { $0.usedPercent < $1.usedPercent })
             .map { Int($0.displayPercent.rounded()) }
     }
 }
@@ -149,7 +178,7 @@ public enum UsageReadError: LocalizedError, Equatable, Sendable {
         case .malformedClaudeResponse:
             "Claude returned an unfamiliar usage response."
         case .antigravityNotRunning:
-            "Antigravity is not running. Open Antigravity to view live model quotas."
+            "Antigravity is unavailable. Sign in with the agy CLI or open Antigravity to view live quotas."
         case .malformedAntigravityResponse:
             "Antigravity returned an unfamiliar quota response."
         case .cursorNotFound:

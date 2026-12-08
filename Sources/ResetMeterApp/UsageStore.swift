@@ -466,7 +466,8 @@ final class UsageStore: ObservableObject {
             usedPercent: 72,
             resetsAt: now.addingTimeInterval(496_740),
             durationMinutes: 10_080,
-            displayMode: .remaining
+            displayMode: .remaining,
+            contributesToHeadline: false
         )
         demoUsage[claudeDefault.id] = ProviderUsage(
             provider: .claude,
@@ -476,27 +477,43 @@ final class UsageStore: ObservableObject {
             planName: "Max 20×"
         )
 
-        let agGemini = UsageLimit(
-            id: "antigravity-demo-gemini",
-            label: "Gemini",
+        let agGeminiFiveHour = UsageLimit(
+            id: "antigravity-gemini-5h",
+            label: "Gemini · 5-hour",
             usedPercent: 12,
             resetsAt: now.addingTimeInterval(13_680),
             durationMinutes: 300,
             displayMode: .remaining
         )
-        let agClaude = UsageLimit(
-            id: "antigravity-demo-claude",
-            label: "Claude & GPT",
+        let agGeminiWeekly = UsageLimit(
+            id: "antigravity-gemini-weekly",
+            label: "Gemini · Weekly",
+            usedPercent: 18,
+            resetsAt: now.addingTimeInterval(388_800),
+            durationMinutes: 10_080,
+            displayMode: .remaining
+        )
+        let agClaudeFiveHour = UsageLimit(
+            id: "antigravity-3p-5h",
+            label: "Claude & GPT · 5-hour",
             usedPercent: 24,
             resetsAt: now.addingTimeInterval(15_120),
             durationMinutes: 300,
             displayMode: .remaining
         )
+        let agClaudeWeekly = UsageLimit(
+            id: "antigravity-3p-weekly",
+            label: "Claude & GPT · Weekly",
+            usedPercent: 20,
+            resetsAt: now.addingTimeInterval(475_200),
+            durationMinutes: 10_080,
+            displayMode: .remaining
+        )
         demoUsage[antigravityDefault.id] = ProviderUsage(
             provider: .antigravity,
-            limits: [agGemini, agClaude],
+            limits: [agGeminiFiveHour, agGeminiWeekly, agClaudeFiveHour, agClaudeWeekly],
             updatedAt: now,
-            sourceDescription: "Live local Antigravity status",
+            sourceDescription: "Live local Antigravity CLI",
             planName: "Google AI Ultra",
             footnote: "2,400 AI credits available"
         )

@@ -36,7 +36,7 @@ Reset Meter does **not** ask you to sign in through a separate browser flow, doe
 | --- | --- |
 | **Codex** | Queries your installed `codex` CLI (`app-server`, including the CLI bundled inside `ChatGPT.app`) per `CODEX_HOME` directory for live rate limits, subscription plan, and banked resets. |
 | **Claude** | Uses a 3-layer read-only pipeline per profile: **(1)** active local Claude Desktop Code session matched to that profile's organization or config directory, **(2)** standalone Claude Code credentials in macOS Keychain or `.credentials.json` (read-only, never rotated), and **(3)** Claude Desktop's `plan-usage-history.json` + `.claude.json` plan metadata when offline or idle. |
-| **Antigravity** | Queries the running local Antigravity `language_server` over loopback (`127.0.0.1`) for live model quota pools (`Gemini`, `Claude & GPT`), subscription tier (for example **Google AI Ultra**), and available AI credits, with a local snapshot fallback while Antigravity is closed. |
+| **Antigravity** | Uses a 3-layer read-only pipeline: **(1)** running local Antigravity `language_server` loopback RPC (`RetrieveUserQuotaSummary` + `GetUserStatus`, discovered via `~/.gemini/antigravity/daemon/*.json`, process environment `ANTIGRAVITY_SERVER_CSRF_TOKEN`, or legacy `--csrf_token`), **(2)** official local `agy` CLI (`agy usage --json` and `/credits`) for live **5-hour** and **Weekly** model-group quotas (`Gemini`, `Claude & GPT`) even while `Antigravity.app` is closed, and **(3)** a local snapshot cache fallback. |
 | **Cursor** | Reads local `cursor-agent` CLI credentials (`~/.cursor/auth.json` / Keychain) or unencrypted `state.vscdb` automatically, and provides a one-click **Connect Cursor…** PKCE flow when Cursor 3.29+ encrypts its desktop token at rest (`cursor-safe-storage:v1:`). Tracks both `Composer + Grok` and `Other models` quota pools across Pro, Pro+, Ultra, Team, and Enterprise spend/pooled limits. |
 
 These integrations use local or provider-internal interfaces rather than stable public usage APIs. A provider update can require a corresponding Reset Meter update.
@@ -54,14 +54,14 @@ If you run separate Personal and Work installations side by side on the same Mac
 
 - **Menu-bar display mode**: Choose **Bars & %**, **Bars Only**, or **% Only** in **Providers…** to fit smaller displays or MacBook notches cleanly, even with 5+ active meters.
 - **Subscription plans**: Account cards display the provider-reported plan pill (such as **Pro**, **Business Pro Lite**, **Max 20×**, **Team**, or **Google AI Ultra**) when available, without clutter when omitted.
-- **Claude model quotas**: Claude cards include **Weekly · Fable** and other model-specific weekly meters when reported, with remaining capacity and reset countdowns. These quotas also contribute to the menu-bar percentage; cached model readings remain available until their verified reset time.
+- **Claude model quotas**: Claude cards include **Weekly · Fable** and other model-specific weekly meters when reported, with remaining capacity and reset countdowns. Model-specific limits do not pull down the main menu-bar meter while overall 5-hour/Weekly Claude capacity remains; cached model readings remain available until their verified reset time.
 - **Codex banked resets & Antigravity AI credits**: Codex cards show available banked resets with expandable expiry countdowns; Antigravity cards surface available AI credits alongside model pool bars.
 - **Live vs. cached indicator**: A green dot indicates a live reading; an orange dot indicates a cached reading when an app is closed or idle. Hover the dot to inspect the exact source.
 - **Per-account visibility**: Toggle **Show** on any card in **Providers…** to hide or show individual accounts in the menu bar and popover without removing the profile.
 
 ## Privacy
 
-- Usage requests go directly to each provider or its local loopback server (`127.0.0.1` for Antigravity, local `codex app-server` RPC for Codex, `api.anthropic.com` for Claude, and `api2.cursor.sh` for Cursor).
+- Usage requests go directly to each provider or its local loopback server / CLI (`127.0.0.1` or local `agy` CLI for Antigravity, local `codex app-server` RPC for Codex, `api.anthropic.com` for Claude, and `api2.cursor.sh` for Cursor).
 - Reset Meter operates strictly read-only against your local AI clients: it never writes to their databases, never mutates `.credentials.json` or Keychain items, and never triggers token-refresh races that could sign an app out.
 - Local offline cache files under `~/Library/Application Support/Reset Meter/Usage Cache/` store only anonymized usage percentages, reset timestamps, and plan names — never tokens, emails, organization IDs, or file contents.
 - Reset Meter does not read prompts, conversations, or repository contents, and has no analytics, telemetry, crash reporter, or update tracker.

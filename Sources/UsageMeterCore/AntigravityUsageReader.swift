@@ -1,32 +1,116 @@
 import Foundation
 
-/// Reads live model quota pools, reset times, subscription tier, and AI credits directly
-/// from the local Antigravity `language_server` loopback RPC — no login or Keychain access required.
+/// Reads live Antigravity model quotas, reset times, subscription tier, banked resets, and AI credits
+/// using purely local, read-only interfaces:
+/// 1. Running local Antigravity `language_server` loopback RPC (`RetrieveUserQuotaSummary` + `GetUserStatus`).
+/// 2. Official local Antigravity CLI (`agy usage --json` + optional `/credits`), live even when the app is closed.
+/// 3. Privacy-safe offline snapshot cache with automatic reset rollover when neither live source is available.
 public enum AntigravityUsageReader {
-    struct ServerTarget: Equatable, Sendable {
-        let pid: String
-        let csrfToken: String
-        let ports: [Int]
+    struct UserStatusMetadata: Equatable, Sendable {
+        let planName: String?
+        let footnote: String?
+    }
+
+    struct LocalServerReading: Equatable, Sendable {
+        let usage: ProviderUsage?
+        let hasStructuredSummary: Bool
+        let metadata: UserStatusMetadata?
+
+        init(
+            usage: ProviderUsage?,
+            hasStructuredSummary: Bool,
+            metadata: UserStatusMetadata? = nil
+        ) {
+            self.usage = usage
+            self.hasStructuredSummary = hasStructuredSummary
+            self.metadata = metadata ?? usage.map { UserStatusMetadata(planName: $0.planName, footnote: $0.footnote) }
+        }
     }
 
     public static func fetch(
         account: ProviderAccount = .defaultAccount(for: .antigravity),
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
         cacheDirectory: URL = UsageSnapshotCache.defaultDirectory
     ) async throws -> ProviderUsage {
         guard account.isValid, account.provider == .antigravity else {
             throw UsageReadError.antigravityNotRunning
         }
 
-        do {
-            let live = try await fetchLive(account: account)
-            UsageSnapshotCache.save(live, accountID: account.id, directory: cacheDirectory)
-            return live
-        } catch let error as UsageReadError where error == .antigravityNotRunning {
-            if let cached = cachedFallback(accountID: account.id, now: Date(), cacheDirectory: cacheDirectory) {
-                return cached
+        let previousSnapshot = UsageSnapshotCache.load(accountID: account.id, directory: cacheDirectory)
+        return try await fetchLocalLayers(
+            languageServer: {
+                try await fetchFromLanguageServer(home: home, previousSnapshot: previousSnapshot)
+            },
+            cli: { inheritedPlan, inheritedFootnote in
+                try await fetchFromCLI(
+                    home: home,
+                    fallbackPlan: inheritedPlan ?? previousSnapshot?.planName,
+                    liveFootnote: inheritedFootnote,
+                    cachedFootnote: previousSnapshot?.footnote
+                )
+            },
+            offlineCache: {
+                cachedFallback(accountID: account.id, now: Date(), cacheDirectory: cacheDirectory)
+            },
+            onLiveSuccess: { live in
+                UsageSnapshotCache.save(live, accountID: account.id, directory: cacheDirectory)
             }
-            throw error
+        )
+    }
+
+    static func fetchLocalLayers(
+        languageServer: @Sendable () async throws -> LocalServerReading?,
+        cli: @Sendable (_ inheritedPlan: String?, _ inheritedFootnote: String?) async throws -> ProviderUsage?,
+        offlineCache: @Sendable () -> ProviderUsage?,
+        onLiveSuccess: @Sendable (ProviderUsage) -> Void = { _ in }
+    ) async throws -> ProviderUsage {
+        var sawMalformed = false
+        var legacyReading: ProviderUsage?
+        var serverMetadata: UserStatusMetadata?
+
+        do {
+            if let serverReading = try await languageServer() {
+                try Task.checkCancellation()
+                if serverReading.hasStructuredSummary, let usage = serverReading.usage {
+                    onLiveSuccess(usage)
+                    return usage
+                }
+                legacyReading = serverReading.usage
+                serverMetadata = serverReading.metadata
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch UsageReadError.malformedAntigravityResponse {
+            sawMalformed = true
+        } catch {
+            // Fall through to CLI or offline cache.
         }
+
+        do {
+            let inheritedPlan = serverMetadata?.planName ?? legacyReading?.planName
+            let inheritedFootnote = serverMetadata?.footnote ?? legacyReading?.footnote
+            if let cliUsage = try await cli(inheritedPlan, inheritedFootnote) {
+                try Task.checkCancellation()
+                onLiveSuccess(cliUsage)
+                return cliUsage
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch UsageReadError.malformedAntigravityResponse {
+            sawMalformed = true
+        } catch {
+            // Fall through to legacy server reading or offline cache.
+        }
+
+        if let legacyReading {
+            onLiveSuccess(legacyReading)
+            return legacyReading
+        }
+
+        if !sawMalformed, let cached = offlineCache() {
+            return cached
+        }
+        throw sawMalformed ? UsageReadError.malformedAntigravityResponse : UsageReadError.antigravityNotRunning
     }
 
     static func cachedFallback(
@@ -37,335 +121,192 @@ public enum AntigravityUsageReader {
         UsageSnapshotCache.staleFallback(
             accountID: accountID,
             now: now,
-            sourceDescription: "Antigravity cache · open Antigravity to update",
+            sourceDescription: "Antigravity cache · sign in to agy or open Antigravity to update",
             directory: cacheDirectory
         )
     }
 
-    private static func fetchLive(account: ProviderAccount) async throws -> ProviderUsage {
+    // MARK: - Layer 1: Local language_server RPC
+
+    private static func fetchFromLanguageServer(
+        home: URL,
+        previousSnapshot: ProviderUsage?
+    ) async throws -> LocalServerReading? {
         let targets = await Task.detached(priority: .utility) {
-            discoverTargets(account: account)
+            discoverTargets(home: home)
         }.value
         guard !targets.isEmpty else {
-            throw UsageReadError.antigravityNotRunning
+            return nil
         }
 
         var sawMalformed = false
+        var bestMetadata: UserStatusMetadata?
+
         for target in targets {
-            for port in target.ports {
-                for scheme in ["http", "https"] {
+            for endpoint in target.candidateEndpoints {
+                try Task.checkCancellation()
+                async let summaryAttempt = queryLoopbackOptional(
+                    scheme: endpoint.scheme,
+                    port: endpoint.port,
+                    path: "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
+                    body: Data(#"{"forceRefresh":true}"#.utf8),
+                    csrfToken: target.csrfToken
+                )
+                async let statusAttempt = queryLoopbackOptional(
+                    scheme: endpoint.scheme,
+                    port: endpoint.port,
+                    path: "/exa.language_server_pb.LanguageServerService/GetUserStatus",
+                    body: Data(#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#.utf8),
+                    csrfToken: target.csrfToken
+                )
+
+                let (summaryData, statusData) = await (summaryAttempt, statusAttempt)
+                try Task.checkCancellation()
+                if summaryData == nil && statusData == nil {
+                    continue
+                }
+
+                let now = Date()
+                let statusMetadata = statusData.flatMap(parseUserStatusMetadata)
+                if let statusMetadata {
+                    bestMetadata = statusMetadata
+                }
+                let resolvedPlan = statusMetadata?.planName ?? previousSnapshot?.planName
+                let resolvedFootnote = statusMetadata?.footnote ?? previousSnapshot?.footnote
+
+                if let summaryData {
                     do {
-                        let data = try await queryUserStatus(scheme: scheme, port: port, csrfToken: target.csrfToken)
-                        try Task.checkCancellation()
-                        return try parse(data: data, now: Date())
-                    } catch is CancellationError {
-                        throw CancellationError()
+                        let usage = try parseQuotaSummary(
+                            data: summaryData,
+                            now: now,
+                            planName: resolvedPlan,
+                            footnote: resolvedFootnote,
+                            sourceDescription: "Live local Antigravity status"
+                        )
+                        return LocalServerReading(usage: usage, hasStructuredSummary: true)
                     } catch UsageReadError.malformedAntigravityResponse {
                         sawMalformed = true
-                    } catch {
-                        continue
+                    }
+                }
+
+                if let statusData {
+                    do {
+                        let legacy = try parse(data: statusData, now: now)
+                        return LocalServerReading(usage: legacy, hasStructuredSummary: false)
+                    } catch UsageReadError.malformedAntigravityResponse {
+                        sawMalformed = true
                     }
                 }
             }
         }
-        throw sawMalformed ? UsageReadError.malformedAntigravityResponse : UsageReadError.antigravityNotRunning
+
+        if let bestMetadata {
+            return LocalServerReading(usage: nil, hasStructuredSummary: false, metadata: bestMetadata)
+        }
+        if sawMalformed {
+            throw UsageReadError.malformedAntigravityResponse
+        }
+        return nil
     }
 
-    private static func queryUserStatus(scheme: String, port: Int, csrfToken: String) async throws -> Data {
-        guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/GetUserStatus") else {
-            throw UsageReadError.antigravityNotRunning
+    private static func queryLoopbackOptional(
+        scheme: String,
+        port: Int,
+        path: String,
+        body: Data,
+        csrfToken: String
+    ) async -> Data? {
+        guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)\(path)") else {
+            return nil
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 1.5
+        request.timeoutInterval = 3
         request.httpShouldHandleCookies = false
-        request.httpBody = Data(#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#.utf8)
+        request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
         request.setValue(csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
 
         let client = scheme == "https" ? loopbackTLSClient : plainLoopbackClient
-        let (data, response) = try await client.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw UsageReadError.antigravityNotRunning
+        guard let (data, response) = try? await client.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            return nil
         }
         return data
     }
 
-    public static func parse(data: Data, now: Date) throws -> ProviderUsage {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let userStatus = (root["userStatus"] as? [String: Any]) ?? (root["cascadeModelConfigData"] != nil ? root : nil) else {
-            throw UsageReadError.malformedAntigravityResponse
-        }
+    // MARK: - Layer 2: Official `agy` CLI
 
-        let userTier = userStatus["userTier"] as? [String: Any]
-        let planStatus = userStatus["planStatus"] as? [String: Any]
-        let planInfo = planStatus?["planInfo"] as? [String: Any]
-        let planName = AccountPlan.antigravity(
-            tierName: userTier?["name"] as? String,
-            planName: planInfo?["planName"] as? String
+    private static func fetchFromCLI(
+        home: URL,
+        fallbackPlan: String?,
+        liveFootnote: String?,
+        cachedFootnote: String?
+    ) async throws -> ProviderUsage? {
+        guard let executable = findAgyExecutable(home: home) else {
+            return nil
+        }
+        let environment = cliEnvironment(executable: executable)
+
+        async let usageData = runAgy(
+            executable: executable,
+            arguments: ["usage", "--json"],
+            environment: environment,
+            currentDirectoryURL: home,
+            timeout: 15
         )
-        let footnote = parseCreditsFootnote(from: userTier)
+        async let creditsData: Data? = liveFootnote == nil
+            ? runAgy(
+                executable: executable,
+                arguments: ["-p", "/credits", "--output-format", "json"],
+                environment: environment,
+                currentDirectoryURL: home,
+                timeout: 12
+            )
+            : nil
 
-        let cascade = userStatus["cascadeModelConfigData"] as? [String: Any]
-        let configs = (cascade?["clientModelConfigs"] as? [[String: Any]]) ?? []
-        let limits = groupQuotaLimits(configs: configs)
+        let (rawUsage, rawCredits) = try await (usageData, creditsData)
+        try Task.checkCancellation()
+        guard let rawUsage else { return nil }
 
-        guard !limits.isEmpty else {
-            throw UsageReadError.malformedAntigravityResponse
-        }
-
-        return ProviderUsage(
-            provider: .antigravity,
-            limits: limits,
-            updatedAt: now,
-            sourceDescription: "Live local Antigravity status",
-            planName: planName,
-            footnote: footnote
+        let resolvedCredits = liveFootnote ?? rawCredits.flatMap(parseCLICredits) ?? cachedFootnote
+        return try parseCLIUsage(
+            data: rawUsage,
+            now: Date(),
+            planName: fallbackPlan,
+            footnote: resolvedCredits
         )
     }
 
-    // MARK: - Smart Quota Pool Grouping
-
-    private enum MacroPool: Int, Comparable {
-        case gemini = 0
-        case claudeGPT = 1
-        case other = 2
-
-        static func < (lhs: MacroPool, rhs: MacroPool) -> Bool { lhs.rawValue < rhs.rawValue }
-    }
-
-    private struct RawModelQuota {
-        let macro: MacroPool
-        let subFamily: String
-        let usedPercent: Double
-        let resetsAt: Date?
-    }
-
-    private static func groupQuotaLimits(configs: [[String: Any]]) -> [UsageLimit] {
-        var entries: [RawModelQuota] = []
-        for config in configs {
-            guard let rawLabel = config["label"] as? String,
-                  let quotaInfo = config["quotaInfo"] as? [String: Any] else { continue }
-            let resetDate = parseDate(quotaInfo["resetTime"] as? String)
-
-            let usedPercent: Double
-            if let number = quotaInfo["remainingFraction"] as? NSNumber,
-               CFGetTypeID(number) != CFBooleanGetTypeID(),
-               number.doubleValue.isFinite {
-                let clamped = min(max(number.doubleValue, 0), 1)
-                usedPercent = (1.0 - clamped) * 100.0
-            } else if resetDate != nil {
-                // In Protobuf3 JSON, remainingFraction == 0.0 is omitted as default scalar value.
-                usedPercent = 100.0
-            } else {
-                continue
-            }
-
-            let baseName = stripEffortSuffix(rawLabel)
-            let (macro, subFamily) = classifyModel(baseName)
-            entries.append(RawModelQuota(macro: macro, subFamily: subFamily, usedPercent: usedPercent, resetsAt: resetDate))
-        }
-
-        guard !entries.isEmpty else { return [] }
-
-        var limits: [UsageLimit] = []
-        for macro in [MacroPool.gemini, .claudeGPT, .other] {
-            let groupEntries = entries.filter { $0.macro == macro }
-            guard !groupEntries.isEmpty else { continue }
-
-            struct BucketKey: Hashable {
-                let tenthPercentUsed: Int
-                let resetMinuteBucket: Int?
-            }
-
-            var bucketOrder: [BucketKey] = []
-            var buckets: [BucketKey: [RawModelQuota]] = [:]
-            for item in groupEntries {
-                let key = BucketKey(
-                    tenthPercentUsed: Int((item.usedPercent * 10).rounded()),
-                    resetMinuteBucket: item.resetsAt.map { Int(($0.timeIntervalSince1970 / 60).rounded()) }
+    private static func runAgy(
+        executable: URL,
+        arguments: [String],
+        environment: [String: String],
+        currentDirectoryURL: URL,
+        timeout: TimeInterval
+    ) async throws -> Data? {
+        let cancellation = CommandCancellation()
+        return try await withTaskCancellationHandler {
+            let result = await Task.detached(priority: .utility) {
+                SubprocessRunner.run(
+                    executable: executable,
+                    arguments: arguments,
+                    environment: environment,
+                    currentDirectoryURL: currentDirectoryURL,
+                    timeout: timeout,
+                    cancellation: cancellation
                 )
-                if buckets[key] == nil { bucketOrder.append(key) }
-                buckets[key, default: []].append(item)
+            }.value
+            if cancellation.isCancelled { throw CancellationError() }
+            guard let result, result.succeeded, !result.stdout.isEmpty else {
+                return nil
             }
-
-            for (index, key) in bucketOrder.enumerated() {
-                guard let items = buckets[key], let representative = items.first else { continue }
-                let distinctFamilies = orderedUnique(items.map(\.subFamily))
-                let label = poolDisplayLabel(
-                    macro: macro,
-                    families: distinctFamilies,
-                    singleBucketForMacro: bucketOrder.count == 1
-                )
-                let worstUsed = items.map(\.usedPercent).max() ?? representative.usedPercent
-                let earliestReset = items.compactMap(\.resetsAt).min()
-                let slug = label.lowercased()
-                    .replacingOccurrences(of: " & ", with: "-")
-                    .replacingOccurrences(of: " ", with: "-")
-                limits.append(
-                    UsageLimit(
-                        id: "antigravity-\(slug)-\(index)",
-                        label: label,
-                        usedPercent: worstUsed,
-                        resetsAt: earliestReset,
-                        durationMinutes: 300,
-                        displayMode: .remaining
-                    )
-                )
-            }
+            return result.stdout
+        } onCancel: {
+            cancellation.cancel()
         }
-        return limits
-    }
-
-    private static func poolDisplayLabel(
-        macro: MacroPool,
-        families: [String],
-        singleBucketForMacro: Bool
-    ) -> String {
-        switch macro {
-        case .gemini:
-            if singleBucketForMacro { return "Gemini" }
-            return families.joined(separator: " + ")
-        case .claudeGPT:
-            let hasClaude = families.contains { $0.hasPrefix("Claude") }
-            let hasGPT = families.contains { $0.hasPrefix("GPT") }
-            if singleBucketForMacro {
-                if hasClaude && hasGPT { return "Claude & GPT" }
-                if hasClaude { return "Claude" }
-                if hasGPT { return "GPT" }
-            }
-            return families.joined(separator: " + ")
-        case .other:
-            return families.joined(separator: " + ")
-        }
-    }
-
-    private static func stripEffortSuffix(_ label: String) -> String {
-        var result = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffixes = [" (High)", " (Medium)", " (Low)", " (Thinking)", " (Fast)"]
-        for suffix in suffixes where result.hasSuffix(suffix) {
-            result = String(result.dropLast(suffix.count))
-        }
-        return result
-    }
-
-    private static func classifyModel(_ baseName: String) -> (MacroPool, String) {
-        let lower = baseName.lowercased()
-        if lower.contains("gemini") {
-            if lower.contains("flash") || lower.contains("lite") {
-                return (.gemini, "Gemini Flash")
-            }
-            return (.gemini, "Gemini Pro")
-        }
-        if lower.contains("claude") {
-            if lower.contains("opus") { return (.claudeGPT, "Claude Opus") }
-            if lower.contains("sonnet") { return (.claudeGPT, "Claude Sonnet") }
-            if lower.contains("haiku") { return (.claudeGPT, "Claude Haiku") }
-            return (.claudeGPT, "Claude")
-        }
-        if lower.contains("gpt") || lower.contains("o1") || lower.contains("o3") || lower.contains("o4") {
-            return (.claudeGPT, "GPT")
-        }
-        return (.other, baseName)
-    }
-
-    private static func orderedUnique(_ values: [String]) -> [String] {
-        var seen = Set<String>()
-        return values.filter { seen.insert($0).inserted }
-    }
-
-    private static func parseCreditsFootnote(from userTier: [String: Any]?) -> String? {
-        guard let credits = userTier?["availableCredits"] as? [[String: Any]] else { return nil }
-        for entry in credits {
-            let rawAmount = entry["creditAmount"]
-            let amount: Int?
-            if let str = rawAmount as? String { amount = Int(str) }
-            else if let num = rawAmount as? NSNumber { amount = num.intValue }
-            else { amount = nil }
-            if let amount, amount >= 0 {
-                let formatted = NumberFormatter.localizedString(from: NSNumber(value: amount), number: .decimal)
-                return "\(formatted) AI credits available"
-            }
-        }
-        return nil
-    }
-
-    private static func parseDate(_ value: String?) -> Date? {
-        guard let value, !value.isEmpty else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: value) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: value)
-    }
-
-    // MARK: - Process Discovery
-
-    static func discoverTargets(account: ProviderAccount) -> [ServerTarget] {
-        guard let psOutput = SubprocessRunner.runString(
-            executable: URL(fileURLWithPath: "/bin/ps"),
-            arguments: ["-axo", "pid,command"],
-            timeout: 3
-        ) else {
-            return []
-        }
-        return parseTargets(psOutput: psOutput) { pid in
-            guard let lsofOutput = SubprocessRunner.runString(
-                executable: URL(fileURLWithPath: "/usr/sbin/lsof"),
-                arguments: ["-Pan", "-p", pid, "-iTCP", "-sTCP:LISTEN"],
-                timeout: 3
-            ) else { return [] }
-            return parseListeningPorts(lsofOutput: lsofOutput)
-        }
-    }
-
-    static func parseTargets(
-        psOutput: String,
-        portsProvider: (String) -> [Int]
-    ) -> [ServerTarget] {
-        var targets: [ServerTarget] = []
-        for rawLine in psOutput.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard line.contains("language_server"),
-                  line.localizedCaseInsensitiveContains("antigravity"),
-                  let csrf = extractFlag("--csrf_token", from: line) else { continue }
-            let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-            guard let pid = parts.first.map(String.init), !pid.isEmpty else { continue }
-            let ports = portsProvider(pid)
-            guard !ports.isEmpty else { continue }
-            targets.append(ServerTarget(pid: pid, csrfToken: csrf, ports: ports))
-        }
-        return targets
-    }
-
-    static func parseListeningPorts(lsofOutput: String) -> [Int] {
-        var ports: [Int] = []
-        var seen = Set<Int>()
-        let markers = ["127.0.0.1:", "[::1]:"]
-        for line in lsofOutput.split(whereSeparator: \.isNewline) {
-            for marker in markers {
-                guard let range = line.range(of: marker) else { continue }
-                let digits = line[range.upperBound...].prefix(while: \.isNumber)
-                if let port = Int(digits), port > 0, seen.insert(port).inserted {
-                    ports.append(port)
-                }
-            }
-        }
-        return ports
-    }
-
-    private static func extractFlag(_ flag: String, from commandLine: String) -> String? {
-        let tokens = commandLine.split(whereSeparator: \.isWhitespace).map(String.init)
-        for (index, token) in tokens.enumerated() {
-            if token == flag, index + 1 < tokens.count {
-                return tokens[index + 1]
-            }
-            if token.hasPrefix(flag + "=") {
-                return String(token.dropFirst(flag.count + 1))
-            }
-        }
-        return nil
     }
 
     private static let plainLoopbackClient = URLSession(configuration: .ephemeral)

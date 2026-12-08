@@ -458,15 +458,13 @@ struct ProviderCard<Controls: View>: View {
                     }
                 }
 
-                if provider == .codex {
-                    if usage.limits.isEmpty {
-                        Text("Usage windows unavailable")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let resets = usage.bankedResets, resets.availableCount > 0 {
-                        BankedResetsView(resets: resets)
-                    }
+                if provider == .codex, usage.limits.isEmpty {
+                    Text("Usage windows unavailable")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let resets = usage.bankedResets, resets.availableCount > 0 {
+                    BankedResetsView(resets: resets)
                 }
 
                 if let footnote = usage.footnote {
